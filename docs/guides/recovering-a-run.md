@@ -37,6 +37,12 @@ Two operations record more, because they destroy more:
   that referenced it. That is the only place the loser survives.
 - **Deletions** store the whole object.
 
+Both are written *before* their request goes out: a merge or delete that
+times out may still have happened on the server, and then the record would
+otherwise be lost. So if a run aborts on a merge or a delete, its line is the
+last one in the run and may describe a change that did not happen — check
+the object on the instance.
+
 One thing is not recoverable: a replaced image. Mealie serves it under a
 fixed path that the new image takes over, so the record says there was one,
 not what it was.
@@ -89,8 +95,9 @@ seven that did not run changed nothing.
 
 ## The index after a failure
 
-A writing `apply` deletes `.mealie_index.json`, because everything it
-measured has just changed. After an abort the index is gone too, and the next
+A writing `apply` deletes `.mealie_index.json` before its first write,
+because everything it measured is about to change. After an abort the index
+is gone too, and the next
 audit rebuilds it — which is what you want, since the corpus is now in a
 state neither the old index nor your plan describes.
 
@@ -101,7 +108,9 @@ state neither the old index nor your plan describes.
   answers a merge that lost references exactly like one that worked.
 - **Nothing is deleted while it is in use.** `delete_food` and `delete_unit`
   are refused while the index shows a recipe using the object — and refused
-  without an index, because then the check is impossible.
+  without an index, because then the check is impossible. Deleting the
+  survivor of a merge in the same plan is refused too: the index predates
+  the merge and would show it unused.
 - **A shortening list field is refused** unless the action says
   `"replace": true`.
 - **A payload for an older Mealie API is refused**, because Mealie ignores
