@@ -71,7 +71,9 @@ def ctx(*args):
     r = subprocess.run([sys.executable, CTX, *map(str, args)],
                        capture_output=True, text=True)
     if r.returncode:
-        sys.exit(f"mealie_ctx {' '.join(map(str, args))} failed:\n{r.stderr}")
+        # stdout carries what an aborted apply did and did not get to
+        sys.exit(f"mealie_ctx {' '.join(map(str, args))} failed:\n"
+                 f"{r.stdout}{r.stderr}")
     return r.stdout
 
 

@@ -653,8 +653,11 @@ def build_index():
         page += 1
     data = {"built": time.time(), "version": INDEX_VERSION,
             "recipes": recipes, "failed": failed}
-    with open(INDEX, "w", encoding="utf-8") as f:
+    # Written aside and swapped in: an index cut off mid-write would make
+    # every later command fail on it until somebody deletes it by hand.
+    with open(INDEX + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+    os.replace(INDEX + ".tmp", INDEX)
     return data
 
 
@@ -2340,9 +2343,17 @@ def _guard_deletes(actions, idx):
     if not idx:
         sys.exit("delete_food/delete_unit needs the index to check that "
                  "nothing references the object. Run an audit first.")
+    # A merge earlier in the plan moves its recipes onto the survivor, which
+    # the index, built before the run, cannot show.
+    merged_into = {(x["op"][6:] + "s", x.get("payload", {}).get("to"))
+                   for x in actions if x["op"] in ("merge_food", "merge_unit")}
     for x in targets:
         kind = "foods" if x["op"] == "delete_food" else "units"
         oid = x.get("payload", {}).get("id")
+        if (kind, oid) in merged_into:
+            sys.exit(f'{x["op"]} {oid}: an earlier merge in this plan moves '
+                     "its recipes onto it, so deleting it strips them. Keep "
+                     "the survivor of a merge.")
         users = _merge_users(idx, kind, oid)
         if users:
             sys.exit(f'{x["op"]} {oid}: {len(users)} recipe(s) still use it '
@@ -2487,7 +2498,7 @@ def cmd_apply(a):
     so a violating plan aborts without touching anything. The same checks
     run under --dry-run, which needs the instance for them: without a
     connection the structural checks still run and the rest is reported as
-    skipped. After a writing run the index is deleted.
+    skipped. Before the first write the index is deleted.
 
     Every applied action is written to CHANGELOG with the state it
     overwrote, before the next action runs. That file is the only way back
@@ -2539,7 +2550,7 @@ def cmd_apply(a):
         print("[dry-run] nothing configured: name collisions and recipe list "
               "fields NOT checked")
     try:
-        merged_away: dict = {x["op"]: set() for x in actions}
+        merged_away: dict = {}
         for x in actions if guarded else []:
             if x["op"] in ("merge_food", "merge_unit"):
                 merged = "foods" if x["op"] == "merge_food" else "units"
@@ -2587,6 +2598,12 @@ def cmd_apply(a):
         print("!! Contains destructive operations (merge/delete). "
               "Recipes will be rewritten, objects deleted.\n")
 
+    # Discarded before the first write, not after the last: a run that aborts
+    # halfway must not leave an index that predates what it did apply.
+    if not a.dry_run and os.path.exists(INDEX):
+        os.remove(INDEX)
+        print("(index discarded – rebuilt on the next audit)")
+
     run = f"{int(time.time())}"
     refs: dict = {}
     renamed: dict = {}          # old slug -> new one, after a rename
@@ -2621,26 +2638,19 @@ def cmd_apply(a):
                 users = _merge_users(idx, kind, payload["from"])
                 fkey = "fromFood" if kind == "foods" else "fromUnit"
                 tkey = "toFood" if kind == "foods" else "toUnit"
+                # Logged before the request: a merge that times out may still
+                # have run, and then this record is all that is left of src.
+                log_change(run, op, {"kind": kind, **payload},
+                           {"source": src, "recipes": users}, payload)
                 mreq("PUT", f"{EP[kind]}/merge",
                      json={fkey: payload["from"], tkey: payload["to"]})
                 print(f'MERGED {kind} {payload["from"]} -> {payload["to"]}')
-                log_change(run, op, {"kind": kind, **payload},
-                           {"source": src, "recipes": users}, payload)
                 _verify_merge(kind, payload["from"], payload["to"], users)
-            elif op in ("update_food", "update_unit"):
-                kind = "foods" if op == "update_food" else "units"
-                fid = payload.pop("id")
-                cur = mreq("GET", f"{EP[kind]}/{fid}")
-                if unchanged(cur, payload):
-                    print(f'UNCHANGED {kind} – {cur.get("name")}')
-                else:
-                    mreq("PUT", f"{EP[kind]}/{fid}", json={**cur, **payload})
-                    print(f'UPDATED {kind} – {cur.get("name")} – '
-                          + ", ".join(payload))
-                    log_change(run, op, {"kind": kind, "id": fid},
-                               {k: cur.get(k) for k in payload}, payload)
-            elif op == "update_organizer":
-                kind = payload.pop("kind")
+            elif op in ("update_food", "update_unit", "update_organizer",
+                        "update_cookbook"):
+                kind = (payload.pop("kind") if op == "update_organizer" else
+                        {"update_food": "foods",
+                         "update_unit": "units"}.get(op, "cookbooks"))
                 oid = payload.pop("id")
                 cur = mreq("GET", f"{EP[kind]}/{oid}")
                 if unchanged(cur, payload):
@@ -2681,31 +2691,21 @@ def cmd_apply(a):
             elif op == "delete_organizer":
                 kind = payload["kind"]
                 gone = mreq("GET", f'{EP[kind]}/{payload["id"]}')
+                log_change(run, op, {"kind": kind, "id": payload["id"]},
+                           gone, payload)       # before: see merge
                 mreq("DELETE", f'{EP[kind]}/{payload["id"]}')
                 print(f'DELETED {kind} {payload["id"]}')
-                log_change(run, op, {"kind": kind, "id": payload["id"]},
-                           gone, payload)
             elif op in ("delete_food", "delete_unit"):
                 kind = "foods" if op == "delete_food" else "units"
                 gone = mreq("GET", f'{EP[kind]}/{payload["id"]}')
+                log_change(run, op, {"kind": kind, "id": payload["id"]},
+                           gone, payload)       # before: see merge
                 mreq("DELETE", f'{EP[kind]}/{payload["id"]}')
                 print(f'DELETED {kind[:-1]} – {gone.get("name")} – '
                       f'{payload["id"]}')
-                log_change(run, op, {"kind": kind, "id": payload["id"]},
-                           gone, payload)
-            elif op == "update_cookbook":
-                cid = payload.pop("id")
-                cur = mreq("GET", f'{EP["cookbooks"]}/{cid}')
-                if unchanged(cur, payload):
-                    print(f'UNCHANGED cookbook – {cur.get("name")}')
-                else:
-                    mreq("PUT", f'{EP["cookbooks"]}/{cid}',
-                         json={**cur, **payload})
-                    print(f'UPDATED cookbook – {cur.get("name")}')
-                    log_change(run, op, {"id": cid},
-                               {k: cur.get(k) for k in payload}, payload)
             elif op == "patch_recipe":
                 slug = payload.pop("slug", None) or a.slug
+                slug = renamed.get(slug, slug)  # renamed by an earlier patch
                 if not slug:
                     sys.exit("patch_recipe needs --slug or a slug in the payload")
                 # Read before writing, even for a single scalar field: a PATCH
@@ -2720,12 +2720,15 @@ def cmd_apply(a):
                 print(f"PATCHED {slug} – " + ", ".join(payload))
                 log_change(run, op, {"slug": slug},
                            {k: cur.get(k) for k in payload}, payload)
+                cache.pop(slug, None)   # a later action compares against this
                 # Mealie re-derives the slug from the name. Every later action on
                 # this recipe – set_image above all – has to follow it, otherwise
                 # it hits a 404 on a recipe that was just written.
                 fresh = res.get("slug") if isinstance(res, dict) else res
                 if isinstance(fresh, str) and fresh and fresh != slug:
                     print(f"SLUG {slug} -> {fresh} (renamed)")
+                    renamed.update({old: fresh for old, new in renamed.items()
+                                    if new == slug})
                     renamed[slug] = fresh
                     if slug == a.slug:
                         a.slug = fresh
@@ -2758,14 +2761,14 @@ def cmd_apply(a):
     except RequestError as e:
         print(f"\n!! ABORTED after {done}/{len(actions)} actions: {e}")
         print(f"applied actions and what they overwrote: {CHANGELOG}")
+        if actions[done]["op"].startswith(("merge_", "delete_")):
+            print(f"{actions[done]['op']} is logged before its request, so "
+                  "its record may describe a change that did not happen - "
+                  "check the object on the instance.")
         rest = [y["op"] for y in actions[done:]]
         print("not applied: " + ", ".join(rest))
         print("No repair attempt is made. Report the state reached and ask.")
         raise SystemExit(1) from e
-
-    if not a.dry_run and os.path.exists(INDEX):
-        os.remove(INDEX)
-        print("(index discarded – rebuilt on the next audit)")
 
 
 def probe(url, token):

@@ -897,6 +897,59 @@ with tempfile.TemporaryDirectory() as tmp:
     except SystemExit as e:
         assert "index" in str(e), e
 
+    # the index predates the plan: a merge moves curry onto the orphan, so
+    # deleting the orphan in the same plan would strip it from curry
+    def write_index():
+        """Put the index back; every writing run discards it."""
+        with open(index, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"built": 0, "version": mealie_ctx.INDEX_VERSION,
+                                 "failed": [], "recipes": [
+                {"slug": "curry", "foods": ["f-used"], "units": [], "tags": [],
+                 "tools": [], "categories": []}]}))
+
+    write_index()
+    calls = []
+    try:
+        run_apply([{"op": "merge_food",
+                    "payload": {"from": "f-used", "to": "f-orphan"}},
+                   {"op": "delete_food", "payload": {"id": "f-orphan"}}],
+                  deleting, tmp, index=index, dry_run=True)
+        raise AssertionError("deleting the survivor of a merge did not abort")
+    except SystemExit as e:
+        assert "survivor" in str(e), e
+
+    # a delete that times out may still have run: its record is already there
+    def timing_out(method, path, **kw):
+        """Serve the object, then time out on the DELETE."""
+        if method == "DELETE":
+            raise mealie_ctx.Timeout("timed out")
+        return deleting(method, path, **kw)
+
+    os.remove(os.path.join(tmp, "changelog.jsonl"))
+    write_index()
+    try:
+        run_apply([{"op": "delete_food", "payload": {"id": "f-orphan"}}],
+                  timing_out, tmp, index=index)
+        raise AssertionError("a timed-out delete did not abort the run")
+    except SystemExit:
+        pass
+    logged = [json.loads(x) for x in
+              open(mealie_ctx.CHANGELOG, encoding="utf-8")]
+    assert logged[0]["before"]["name"] == "Test artefact", logged
+    # and the run that aborted took the index with it
+    assert not os.path.exists(index), "an aborted run left its index behind"
+
+# 12s. A second patch on a recipe the first one renamed follows the new slug.
+with tempfile.TemporaryDirectory() as tmp:
+    calls = []
+    run_apply([{"op": "patch_recipe",
+                "payload": {"slug": "lentil-curry", "name": "Red lentil curry"}},
+               {"op": "patch_recipe",
+                "payload": {"slug": "lentil-curry", "totalTime": "PT30M"}}],
+              fake_mreq, tmp)
+    writes = [p for m, p in calls if m == "PATCH"]
+    assert writes == ["/recipes/lentil-curry", "/recipes/red-lentil-curry"], calls
+
 # labels are organizers to this format; an unknown kind is named, not a
 # KeyError halfway through the run
 with tempfile.TemporaryDirectory() as tmp:
